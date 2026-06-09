@@ -7,7 +7,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "package": "electron-packager . CSVPad --platform=win32 --arch=x64 --out=dist --overwrite --ignore=\"^/dist$\" --ignore=\"(^/\\.git)\"",
+    "icon": "node build/gen-icon.js",
+    "package": "electron-packager . CSVPad --platform=win32 --arch=x64 --out=dist --overwrite --icon=build/icon.ico --ignore=\"^/dist$\" --ignore=\"(^/\\.git)\"",
     "build": "electron-builder --win portable"
   },
   "dependencies": {
@@ -19,7 +20,8 @@
   "devDependencies": {
     "@electron/packager": "^20.0.0",
     "electron": "^34.0.0",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^25.1.8",
+    "png-to-ico": "^3.0.1"
   },
   "build": {
     "appId": "com.csvpad.app",
@@ -29,6 +31,7 @@
       "output": "dist"
     },
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "portable",

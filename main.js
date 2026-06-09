@@ -72,6 +72,7 @@ function createWindow() {
     width: 1280,
     height: 840,
     autoHideMenuBar: true,
+    icon: path.join(__dirname, 'icon.png'),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#15171c' : '#ffffff',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -120,6 +121,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  app.setAppUserModelId('com.csvpad.app');
   nativeTheme.themeSource = 'system';
   createWindow();
 });
