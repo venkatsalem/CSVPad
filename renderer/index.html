@@ -1,0 +1,89 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>CSVPad</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Google+Sans+Flex:wght@400;500;600&display=swap" />
+  <link rel="stylesheet" href="../node_modules/ag-grid-community/styles/ag-grid.css" />
+  <link rel="stylesheet" href="../node_modules/ag-grid-community/styles/ag-theme-quartz.css" />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <header id="toolbar">
+    <div class="brand">CSV<span>Pad</span></div>
+    <button id="btn-new" title="New blank table (Ctrl+N)">New</button>
+    <button id="btn-open" title="Open file (Ctrl+O)">Open</button>
+    <button id="btn-save" title="Save (Ctrl+S)">Save</button>
+    <button id="btn-saveas" title="Save As (Ctrl+Shift+S)">Save As</button>
+    <div class="sep"></div>
+    <label class="toggle" title="Treat the first row of the file as column headers">
+      <input type="checkbox" id="chk-header" checked /> Header row
+    </label>
+    <div class="sep"></div>
+    <button id="btn-add-row" title="Append a row at the end">+ Row</button>
+    <button id="btn-add-col" title="Append a column at the end">+ Column</button>
+    <div class="spacer"></div>
+    <button id="btn-find" title="Find &amp; replace (Ctrl+F)">Find</button>
+  </header>
+
+  <div id="main">
+    <div id="grid" class="ag-theme-quartz-dark"></div>
+
+    <div id="find-panel" class="hidden">
+      <div class="find-row">
+        <input id="find-input" placeholder="Find" spellcheck="false" />
+        <span id="find-count">0/0</span>
+        <button id="find-prev" title="Previous match (Shift+Enter)">&#9650;</button>
+        <button id="find-next" title="Next match (Enter)">&#9660;</button>
+        <label class="find-case" title="Match case"><input type="checkbox" id="find-case" /> Aa</label>
+        <button id="find-close" title="Close (Esc)">&#10005;</button>
+      </div>
+      <div class="find-row hidden" id="replace-row">
+        <input id="replace-input" placeholder="Replace with" spellcheck="false" />
+        <button id="btn-replace" title="Replace in current match cell">Replace</button>
+        <button id="btn-replace-all" title="Replace everywhere">All</button>
+      </div>
+    </div>
+
+    <div id="welcome">
+      <div class="w-card">
+        <div class="w-logo">CSV<span>Pad</span></div>
+        <p>Fast, keyboard-friendly CSV editing.</p>
+        <div class="w-actions">
+          <button id="w-open" class="primary">Open CSV&#8230;</button>
+          <button id="w-new">New blank table</button>
+        </div>
+        <p class="w-hint">&#8230;or drop a file anywhere in this window</p>
+        <div id="w-recent"></div>
+      </div>
+    </div>
+  </div>
+
+  <footer id="status">
+    <span id="st-dims">&#8211;</span>
+    <span id="st-pos"></span>
+    <span class="spacer"></span>
+    <span id="st-dirty" class="hidden" title="Unsaved changes">&#9679;</span>
+    <span id="st-delim"></span>
+    <span id="st-enc"></span>
+    <span id="st-eol"></span>
+  </footer>
+
+  <div id="ctx-menu" class="hidden"></div>
+
+  <div id="modal-backdrop" class="hidden">
+    <div class="modal">
+      <h3>Rename column</h3>
+      <input id="rename-input" spellcheck="false" />
+      <div class="modal-actions">
+        <button id="rename-cancel">Cancel</button>
+        <button id="rename-ok" class="primary">Rename</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="../node_modules/papaparse/papaparse.min.js"></script>
+  <script src="../node_modules/ag-grid-community/dist/ag-grid-community.min.noStyle.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

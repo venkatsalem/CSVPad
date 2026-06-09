@@ -1,0 +1,48 @@
+{
+  "name": "csvpad",
+  "version": "0.1.0",
+  "description": "Fast, keyboard-friendly CSV editor",
+  "author": "Venkat Sadasivam",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "package": "electron-packager . CSVPad --platform=win32 --arch=x64 --out=dist --overwrite --ignore=\"^/dist$\" --ignore=\"(^/\\.git)\"",
+    "build": "electron-builder --win portable"
+  },
+  "dependencies": {
+    "ag-grid-community": "^32.3.3",
+    "iconv-lite": "^0.6.3",
+    "jschardet": "^3.1.4",
+    "papaparse": "^5.4.1"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.0.0",
+    "electron": "^34.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.csvpad.app",
+    "productName": "CSVPad",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "files": [
+      "**/*",
+      "!dist/**",
+      "!**/*.map",
+      "!**/.git/**"
+    ]
+  }
+}
