@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const jschardet = require('jschardet');
@@ -177,6 +177,10 @@ ipcMain.handle('file:save-as', async (e, { suggestedName, text, encoding, bom })
 });
 
 ipcMain.handle('recent:list', () => loadRecent().filter((p) => fs.existsSync(p)));
+
+ipcMain.on('clip:write', (e, text) => clipboard.writeText(String(text ?? '')));
+
+ipcMain.handle('clip:read', () => clipboard.readText());
 
 ipcMain.on('doc:dirty', (e, d) => { isDirty = !!d; });
 

@@ -383,6 +383,79 @@ function clearFocusedCell() {
   api.refreshCells({ force: true });
 }
 
+/* ---------- clipboard ---------- */
+
+function copyRows(stateIdxs) {
+  const rows = stateIdxs.map((i) => (state.rows[i] || []).map((c) => (c == null ? '' : String(c))));
+  if (!rows.length) return;
+  window.csvpad.clipWrite(Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' }));
+}
+
+function copyCell(cut) {
+  const fc = focusedCell();
+  if (!fc) return;
+  const v = String(state.rows[fc.stateRow]?.[fc.col] ?? '');
+  window.csvpad.clipWrite(v);
+  if (cut && v !== '') {
+    state.rows[fc.stateRow][fc.col] = '';
+    setDirty(true);
+    api.refreshCells({ force: true });
+  }
+}
+
+/*
+ * Clicking a cell also selects its row, so a bare Ctrl+C copies the focused
+ * CELL; only an explicit multi-row selection (Ctrl/Shift+click) copies rows.
+ */
+function smartCopy(cut) {
+  const sel = api.getSelectedNodes();
+  if (sel.length > 1) {
+    const idxs = sel.map((n) => n.data.__i).sort((a, b) => a - b);
+    copyRows(idxs);
+    if (cut) {
+      idxs.forEach((i) => { state.rows[i] = new Array(state.colCount).fill(''); });
+      setDirty(true);
+      api.refreshCells({ force: true });
+    }
+  } else {
+    copyCell(cut);
+  }
+}
+
+async function pasteClipboard() {
+  const text = await window.csvpad.clipRead();
+  if (!text) return;
+  const fc = focusedCell();
+  if (!fc) return;
+  const block = Papa.parse(text.replace(/(\r\n|\r|\n)$/, ''), { header: false, dynamicTyping: false }).data;
+  if (!block.length) return;
+  if (block.length === 1 && block[0].length === 1) {
+    state.rows[fc.stateRow][fc.col] = block[0][0];
+    setDirty(true);
+    api.refreshCells({ force: true });
+    return;
+  }
+  let structural = false;
+  const needRows = fc.stateRow + block.length - state.rows.length;
+  for (let i = 0; i < needRows; i++) {
+    state.rows.push(new Array(state.colCount).fill(''));
+    structural = true;
+  }
+  const blockW = Math.max(...block.map((r) => r.length));
+  if (state.colCount < fc.col + blockW) {
+    state.colCount = fc.col + blockW;
+    structural = true;
+  }
+  block.forEach((brow, ri) => {
+    const row = state.rows[fc.stateRow + ri];
+    brow.forEach((v, ci) => { row[fc.col + ci] = v; });
+  });
+  setDirty(true);
+  if (structural) refreshGrid();
+  else api.refreshCells({ force: true });
+  focusCell(fc.display, fc.col);
+}
+
 /* ---------- rename column modal ---------- */
 
 let renameColIdx = -1;
@@ -438,6 +511,16 @@ function showContextMenu(ev, stateRow, col) {
   };
 
   const display = stateRow - dataOffset();
+  if (col >= 0) {
+    item('Copy cell', () => copyCell(false), { kbd: 'Ctrl+C' });
+    item('Cut cell', () => copyCell(true), { kbd: 'Ctrl+X' });
+    item('Paste', () => pasteClipboard(), { kbd: 'Ctrl+V' });
+  }
+  item('Copy row(s)', () => {
+    const sel = api.getSelectedNodes().map((n) => n.data.__i);
+    copyRows(sel.length ? sel.sort((a, b) => a - b) : [stateRow]);
+  });
+  div();
   item('Insert row above', () => {
     insertRow(stateRow);
     focusCell(display, Math.max(col, 0));
@@ -697,6 +780,15 @@ function wireEvents() {
         e.preventDefault();
         const fc = focusedCell();
         if (fc && moveRow(fc.stateRow, 1)) focusCell(fc.display + 1, fc.col);
+      } else if (mod && k === 'c' && inGrid) {
+        e.preventDefault();
+        smartCopy(false);
+      } else if (mod && k === 'x' && inGrid) {
+        e.preventDefault();
+        smartCopy(true);
+      } else if (mod && k === 'v' && inGrid) {
+        e.preventDefault();
+        pasteClipboard();
       } else if (mod && k === 'd') {
         e.preventDefault();
         const fc = focusedCell();
@@ -738,4 +830,4 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* debug / probe hook */
-window.__cp = { state, openPath: openFilePath, newDoc, buildCsvText };
+window.__cp = { state, openPath: openFilePath, newDoc, buildCsvText, focusCell, smartCopy, pasteClipboard };

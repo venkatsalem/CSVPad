@@ -18,6 +18,8 @@ Electron + AG Grid + PapaParse.
 | Ctrl+N / Ctrl+O | New / Open |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
 | Ctrl+F / Ctrl+H | Find / Find & replace |
+| Ctrl+C / Ctrl+X | Copy / cut cell (rows when multi-selected via Ctrl/Shift+click) |
+| Ctrl+V | Paste — multi-cell blocks expand the grid Excel-style |
 | Ctrl+D | Duplicate row |
 | Alt+↑ / Alt+↓ | Move row up / down |
 | Delete | Clear cell |
