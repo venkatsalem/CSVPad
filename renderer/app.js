@@ -27,6 +27,18 @@ let api = null;
 let matches = [];
 let matchIdx = -1;
 
+/*
+ * Selection is a rectangle over DISPLAYED rows (0-based, header row excluded)
+ * and DATA columns. Row selection = full-width rectangle, column selection =
+ * full-height rectangle, so copy/paste/clear only need one code path.
+ */
+const selection = { ar: 0, ac: 0, fr: 0, fc: 0 };
+let dragMode = null; // 'cell' | 'row' while the mouse button is down
+let mouseSelecting = false; // a left-button press inside the grid is in progress
+let lastMouseShift = false; // shift state of the latest mouse press (header events carry no Event)
+const ignoredFocusPositions = new Set(); // focus events caused by our own selection helpers
+let paintQueued = false;
+
 const $ = (id) => document.getElementById(id);
 
 /* ---------- helpers ---------- */
@@ -77,6 +89,186 @@ function updateStatus() {
   $('st-delim').textContent = delimName(state.delimiter);
   $('st-enc').textContent = state.encoding.toUpperCase() + (state.bom ? ' BOM' : '');
   $('st-eol').textContent = state.newline === '\r\n' ? 'CRLF' : state.newline === '\r' ? 'CR' : 'LF';
+}
+
+/* ---------- selection ---------- */
+
+function clampInt(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function displayedCount() {
+  return api ? api.getDisplayedRowCount() : 0;
+}
+
+function selBounds() {
+  return {
+    r1: Math.min(selection.ar, selection.fr),
+    r2: Math.max(selection.ar, selection.fr),
+    c1: Math.min(selection.ac, selection.fc),
+    c2: Math.max(selection.ac, selection.fc),
+  };
+}
+
+function inSelection(row, col) {
+  const b = selBounds();
+  return row >= b.r1 && row <= b.r2 && col >= b.c1 && col <= b.c2;
+}
+
+function clampSelection() {
+  const maxR = Math.max(0, displayedCount() - 1);
+  const maxC = Math.max(0, state.colCount - 1);
+  selection.ar = clampInt(selection.ar, 0, maxR);
+  selection.fr = clampInt(selection.fr, 0, maxR);
+  selection.ac = clampInt(selection.ac, 0, maxC);
+  selection.fc = clampInt(selection.fc, 0, maxC);
+}
+
+function resetSelection() {
+  selection.ar = 0;
+  selection.ac = 0;
+  selection.fr = 0;
+  selection.fc = 0;
+}
+
+function ignoreFocusAt(row, colId) {
+  ignoredFocusPositions.add(row + '|' + colId);
+}
+
+function setSelection(r1, c1, r2, c2, opts = {}) {
+  selection.ar = r1;
+  selection.ac = c1;
+  selection.fr = r2;
+  selection.fc = c2;
+  clampSelection();
+  if (opts.focus) {
+    const b = selBounds();
+    ignoreFocusAt(b.r1, 'c' + b.c1);
+    focusCell(b.r1, b.c1);
+  }
+  queuePaint();
+}
+
+function selectAll() {
+  if (!state.loaded || !api || !displayedCount()) return;
+  setSelection(0, 0, displayedCount() - 1, Math.max(0, state.colCount - 1));
+  if (!api.getFocusedCell()) {
+    const b = selBounds();
+    ignoreFocusAt(b.r1, 'c' + b.c1);
+    focusCell(b.r1, b.c1);
+  }
+}
+
+function selectRowAt(display, extend) {
+  if (!state.loaded) return;
+  const maxC = Math.max(0, state.colCount - 1);
+  if (extend) {
+    selection.fr = display;
+    selection.ac = 0;
+    selection.fc = maxC;
+  } else {
+    selection.ar = display;
+    selection.ac = 0;
+    selection.fr = display;
+    selection.fc = maxC;
+  }
+  clampSelection();
+  queuePaint();
+}
+
+function selectColumnAt(col, extend) {
+  if (!state.loaded) return;
+  const maxR = Math.max(0, displayedCount() - 1);
+  if (extend) {
+    selection.fc = col;
+    selection.ar = 0;
+    selection.fr = maxR;
+  } else {
+    selection.ac = col;
+    selection.fc = col;
+    selection.ar = 0;
+    selection.fr = maxR;
+  }
+  clampSelection();
+  queuePaint();
+}
+
+function extendSelectionBy(dr, dc) {
+  if (!state.loaded || !api) return;
+  const maxR = Math.max(0, displayedCount() - 1);
+  const maxC = Math.max(0, state.colCount - 1);
+  selection.fr = clampInt(selection.fr + dr, 0, maxR);
+  selection.fc = clampInt(selection.fc + dc, 0, maxC);
+  ignoreFocusAt(selection.fr, 'c' + selection.fc);
+  api.ensureIndexVisible(selection.fr);
+  api.ensureColumnVisible('c' + selection.fc);
+  api.setFocusedCell(selection.fr, 'c' + selection.fc);
+  queuePaint();
+}
+
+function updateSelectionLabel() {
+  const el = $('st-pos');
+  if (!state.loaded || !displayedCount()) {
+    el.textContent = '';
+    return;
+  }
+  const b = selBounds();
+  const rows = b.r2 - b.r1 + 1;
+  const cols = b.c2 - b.c1 + 1;
+  const start = `${colLetter(b.c1)}${b.r1 + 1}`;
+  if (rows === 1 && cols === 1) {
+    el.textContent = start;
+    return;
+  }
+  el.textContent = `${start}:${colLetter(b.c2)}${b.r2 + 1} · ${rows}×${cols}`;
+}
+
+/*
+ * Highlighting is painted directly on the rendered cells rather than through
+ * ag-grid's cellClass, because Community has no range model and force-refreshing
+ * cells would throw away the focused cell. Rendered cells are recycled while
+ * scrolling, so the viewport/model events repaint the visible window.
+ */
+function paintSelection() {
+  paintQueued = false;
+  const grid = $('grid');
+  if (!grid) return;
+  grid.querySelectorAll('.cp-sel, .cp-sel-row, .cp-col-sel').forEach((el) => {
+    el.classList.remove('cp-sel', 'cp-sel-row', 'cp-col-sel');
+  });
+  updateSelectionLabel();
+  if (!state.loaded || !displayedCount()) return;
+  const b = selBounds();
+  grid.querySelectorAll('.ag-row[row-index]').forEach((rowEl) => {
+    const r = parseInt(rowEl.getAttribute('row-index'), 10);
+    if (!(r >= b.r1 && r <= b.r2)) return;
+    rowEl.querySelectorAll('.ag-cell[col-id]').forEach((cellEl) => {
+      const colId = cellEl.getAttribute('col-id');
+      if (colId === '#') {
+        cellEl.classList.add('cp-sel-row');
+        return;
+      }
+      if (!colId || colId[0] !== 'c') return;
+      const c = parseInt(colId.slice(1), 10);
+      if (c >= b.c1 && c <= b.c2) cellEl.classList.add('cp-sel');
+    });
+  });
+  grid.querySelectorAll('.ag-header-cell[col-id]').forEach((headEl) => {
+    const colId = headEl.getAttribute('col-id');
+    if (!colId || colId[0] !== 'c') return;
+    const c = parseInt(colId.slice(1), 10);
+    if (c >= b.c1 && c <= b.c2) headEl.classList.add('cp-col-sel');
+  });
+}
+
+function queuePaint() {
+  if (document.hidden) {
+    paintSelection();
+    return;
+  }
+  if (paintQueued) return;
+  paintQueued = true;
+  requestAnimationFrame(paintSelection);
 }
 
 /* ---------- grid ---------- */
@@ -132,7 +324,9 @@ function buildRowData() {
 function refreshGrid() {
   api.setGridOption('columnDefs', buildColumnDefs());
   api.setGridOption('rowData', buildRowData());
+  clampSelection();
   updateStatus();
+  queuePaint();
 }
 
 function initGrid() {
@@ -140,7 +334,6 @@ function initGrid() {
     columnDefs: [],
     rowData: [],
     defaultColDef: { resizable: true, sortable: false, minWidth: 70, width: 150 },
-    rowSelection: { mode: 'multiRow', checkboxes: false, headerCheckbox: false, enableClickSelection: true },
     undoRedoCellEditing: true,
     undoRedoCellEditingLimit: 200,
     stopEditingWhenCellsLoseFocus: true,
@@ -149,17 +342,85 @@ function initGrid() {
     headerHeight: 30,
     rowHeight: 28,
     onCellFocused: (p) => {
-      if (p.rowIndex == null || !p.column || p.column.getColId() === '#') {
-        $('st-pos').textContent = '';
+      const colKey = p.column && (p.column.getColId ? p.column.getColId() : p.column);
+      if (p.rowIndex != null && ignoredFocusPositions.delete(p.rowIndex + '|' + colKey)) return;
+      if (!p.column || p.rowIndex == null || colKey === '#') return;
+      // ag-grid focuses a cell on mousedown *before* firing onCellMouseDown, so
+      // while a click/drag is in progress the mouse handler owns the selection.
+      if (mouseSelecting || isEditing()) return;
+      if (typeof colKey !== 'string' || colKey[0] !== 'c') return;
+      const c = parseInt(colKey.slice(1), 10);
+      setSelection(p.rowIndex, c, p.rowIndex, c);
+    },
+    onCellMouseDown: (p) => {
+      if (!state.loaded || p.rowIndex == null) return;
+      const ev = p.event;
+      if (!ev || ev.button !== 0) return;
+      const colId = p.column.getColId();
+      ignoreFocusAt(p.rowIndex, colId);
+      if (colId === '#') {
+        dragMode = 'row';
+        selectRowAt(p.rowIndex, !!ev.shiftKey);
+      } else if (colId[0] === 'c') {
+        const c = parseInt(colId.slice(1), 10);
+        dragMode = 'cell';
+        if (ev.shiftKey) {
+          selection.fr = p.rowIndex;
+          selection.fc = c;
+          clampSelection();
+          queuePaint();
+        } else {
+          setSelection(p.rowIndex, c, p.rowIndex, c);
+        }
+      }
+    },
+    onCellMouseOver: (p) => {
+      if (!dragMode || p.rowIndex == null) return;
+      if (dragMode === 'row') {
+        if (p.rowIndex === selection.fr) return;
+        selection.fr = p.rowIndex;
+        clampSelection();
+        queuePaint();
         return;
       }
-      const c = parseInt(p.column.getColId().slice(1), 10);
-      $('st-pos').textContent = `R${p.rowIndex + 1} : ${colLetter(c)}`;
-    },
-    onCellContextMenu: (p) => {
       const colId = p.column.getColId();
-      if (colId !== '#') api.setFocusedCell(p.rowIndex, colId);
-      showContextMenu(p.event, p.node.data.__i, colId === '#' ? -1 : parseInt(colId.slice(1), 10));
+      if (!colId || colId[0] !== 'c') return;
+      const c = parseInt(colId.slice(1), 10);
+      if (p.rowIndex === selection.fr && c === selection.fc) return;
+      selection.fr = p.rowIndex;
+      selection.fc = c;
+      clampSelection();
+      queuePaint();
+    },
+    onColumnHeaderClicked: (p) => {
+      if (!state.loaded || !p.column || !p.column.getColId) return;
+      const colId = p.column.getColId();
+      if (!colId || colId[0] !== 'c') return;
+      const ev = p.event;
+      if (ev && ev.target && ev.target.closest && ev.target.closest('.ag-header-cell-resize')) return;
+      // ColumnHeaderClickedEvent does not carry the MouseEvent, so use the
+      // shift state recorded from the preceding mousedown.
+      selectColumnAt(parseInt(colId.slice(1), 10), lastMouseShift);
+    },
+    onViewportChanged: () => queuePaint(),
+    onModelUpdated: () => queuePaint(),
+    onCellContextMenu: (p) => {
+      if (!state.loaded || p.rowIndex == null) return;
+      const colId = p.column.getColId();
+      const c = colId === '#' ? -1 : parseInt(colId.slice(1), 10);
+      const b = selBounds();
+      const inside = c >= 0
+        ? inSelection(p.rowIndex, c)
+        : p.rowIndex >= b.r1 && p.rowIndex <= b.r2 && b.c1 === 0 && b.c2 >= state.colCount - 1;
+      if (!inside) {
+        if (c >= 0) setSelection(p.rowIndex, c, p.rowIndex, c);
+        else selectRowAt(p.rowIndex, false);
+      }
+      if (c >= 0) {
+        ignoreFocusAt(p.rowIndex, colId);
+        api.setFocusedCell(p.rowIndex, colId);
+      }
+      showContextMenu(p.event, p.node.data.__i, c, c < 0 ? 'row' : 'cell');
     },
   });
 }
@@ -179,6 +440,7 @@ function newDoc() {
   state.fileName = 'untitled.csv';
   state.loaded = true;
   $('chk-header').checked = false;
+  resetSelection();
   setDirty(false);
   hideWelcome();
   refreshGrid();
@@ -211,6 +473,7 @@ function applyPayload(payload) {
   state.headerRow = true;
   state.loaded = true;
   $('chk-header').checked = true;
+  resetSelection();
   setDirty(false);
   hideWelcome();
   refreshGrid();
@@ -291,10 +554,13 @@ function insertRow(at) {
 }
 
 function selectedStateRows() {
-  const sel = api.getSelectedNodes().map((n) => n.data.__i);
-  if (sel.length) return sel.sort((a, b) => a - b);
-  const fc = focusedCell();
-  return fc ? [fc.stateRow] : [];
+  const b = selBounds();
+  const out = [];
+  for (let r = b.r1; r <= b.r2; r++) {
+    const node = api.getDisplayedRowAtIndex(r);
+    if (node) out.push(node.data.__i);
+  }
+  return out;
 }
 
 function deleteRows(stateIdxs) {
@@ -339,6 +605,46 @@ function deleteCol(i) {
   refreshGrid();
 }
 
+function deleteCols(from, to) {
+  const count = to - from + 1;
+  if (count <= 0 || count >= state.colCount) return;
+  state.rows.forEach((r) => r.splice(from, count));
+  state.colCount -= count;
+  setDirty(true);
+  refreshGrid();
+  const keep = Math.min(from, state.colCount - 1);
+  if (displayedCount()) setSelection(0, keep, displayedCount() - 1, keep);
+}
+
+/*
+ * Delete removes entire rows/columns when a full row/column selection is
+ * active (row numbers or column headers clicked), otherwise clears the cells.
+ */
+function deleteSelection() {
+  if (!state.loaded) return;
+  const b = selBounds();
+  const maxR = displayedCount() - 1;
+  const maxC = state.colCount - 1;
+  if (maxR < 0) return;
+  const fullRows = b.c1 === 0 && b.c2 >= maxC;
+  const fullCols = b.r1 === 0 && b.r2 >= maxR;
+  if (fullRows && fullCols) {
+    clearSelectionCells();
+    return;
+  }
+  if (fullRows) {
+    deleteRows(selectedStateRows());
+    const keep = Math.min(b.r1, displayedCount() - 1);
+    if (keep >= 0) setSelection(keep, 0, keep, maxC);
+    return;
+  }
+  if (fullCols) {
+    deleteCols(b.c1, b.c2);
+    return;
+  }
+  clearSelectionCells();
+}
+
 function duplicateCol(i) {
   state.rows.forEach((r) => r.splice(Math.min(i + 1, r.length), 0, r[i] ?? ''));
   state.colCount++;
@@ -373,14 +679,36 @@ function sortByCol(i, asc) {
   refreshGrid();
 }
 
-function clearFocusedCell() {
-  const fc = focusedCell();
-  if (!fc) return;
-  const row = state.rows[fc.stateRow];
-  if (!row || (row[fc.col] ?? '') === '') return;
-  row[fc.col] = '';
+function clearSelectionCells() {
+  if (!state.loaded) return;
+  const b = selBounds();
+  const fullWidth = b.c1 === 0 && b.c2 >= state.colCount - 1;
+  const touched = new Set();
+  let changed = false;
+  for (let r = b.r1; r <= b.r2; r++) {
+    const node = api.getDisplayedRowAtIndex(r);
+    if (!node) continue;
+    const row = state.rows[node.data.__i];
+    if (!row) continue;
+    if (fullWidth) {
+      if (row.some((v) => (v ?? '') !== '')) {
+        state.rows[node.data.__i] = new Array(state.colCount).fill('');
+        touched.add(node);
+        changed = true;
+      }
+      continue;
+    }
+    for (let c = b.c1; c <= b.c2; c++) {
+      if ((row[c] ?? '') === '') continue;
+      row[c] = '';
+      touched.add(node);
+      changed = true;
+    }
+  }
+  if (!changed) return;
   setDirty(true);
-  api.refreshCells({ force: true });
+  api.refreshCells({ rowNodes: [...touched] });
+  queuePaint();
 }
 
 /* ---------- clipboard ---------- */
@@ -391,69 +719,72 @@ function copyRows(stateIdxs) {
   window.csvpad.clipWrite(Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' }));
 }
 
-function copyCell(cut) {
-  const fc = focusedCell();
-  if (!fc) return;
-  const v = String(state.rows[fc.stateRow]?.[fc.col] ?? '');
-  window.csvpad.clipWrite(v);
-  if (cut && v !== '') {
-    state.rows[fc.stateRow][fc.col] = '';
-    setDirty(true);
-    api.refreshCells({ force: true });
+function copySelection(cut) {
+  if (!state.loaded || !displayedCount()) return false;
+  const b = selBounds();
+  const rows = [];
+  for (let r = b.r1; r <= b.r2; r++) {
+    const node = api.getDisplayedRowAtIndex(r);
+    if (!node) continue;
+    const row = state.rows[node.data.__i] || [];
+    const out = [];
+    for (let c = b.c1; c <= b.c2; c++) out.push(row[c] == null ? '' : String(row[c]));
+    rows.push(out);
   }
-}
-
-/*
- * Clicking a cell also selects its row, so a bare Ctrl+C copies the focused
- * CELL; only an explicit multi-row selection (Ctrl/Shift+click) copies rows.
- */
-function smartCopy(cut) {
-  const sel = api.getSelectedNodes();
-  if (sel.length > 1) {
-    const idxs = sel.map((n) => n.data.__i).sort((a, b) => a - b);
-    copyRows(idxs);
-    if (cut) {
-      idxs.forEach((i) => { state.rows[i] = new Array(state.colCount).fill(''); });
-      setDirty(true);
-      api.refreshCells({ force: true });
-    }
-  } else {
-    copyCell(cut);
-  }
+  if (!rows.length) return false;
+  window.csvpad.clipWrite(Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' }));
+  if (cut) clearSelectionCells();
+  return true;
 }
 
 async function pasteClipboard() {
+  if (!state.loaded) return;
   const text = await window.csvpad.clipRead();
   if (!text) return;
-  const fc = focusedCell();
-  if (!fc) return;
   const block = Papa.parse(text.replace(/(\r\n|\r|\n)$/, ''), { header: false, dynamicTyping: false }).data;
   if (!block.length) return;
-  if (block.length === 1 && block[0].length === 1) {
-    state.rows[fc.stateRow][fc.col] = block[0][0];
-    setDirty(true);
-    api.refreshCells({ force: true });
-    return;
-  }
+
+  const b = selBounds();
+  const startDisplay = b.r1;
+  const startCol = b.c1;
+  const node = api.getDisplayedRowAtIndex(startDisplay);
+  if (!node) return;
+  const startState = node.data.__i;
+  const blockW = Math.max(1, ...block.map((r) => r.length));
+
   let structural = false;
-  const needRows = fc.stateRow + block.length - state.rows.length;
+  const needRows = startState + block.length - state.rows.length;
   for (let i = 0; i < needRows; i++) {
     state.rows.push(new Array(state.colCount).fill(''));
     structural = true;
   }
-  const blockW = Math.max(...block.map((r) => r.length));
-  if (state.colCount < fc.col + blockW) {
-    state.colCount = fc.col + blockW;
+  if (state.colCount < startCol + blockW) {
+    state.colCount = startCol + blockW;
+    state.rows.forEach((row) => {
+      while (row.length < state.colCount) row.push('');
+    });
     structural = true;
   }
+
   block.forEach((brow, ri) => {
-    const row = state.rows[fc.stateRow + ri];
-    brow.forEach((v, ci) => { row[fc.col + ci] = v; });
+    const row = state.rows[startState + ri];
+    for (let ci = 0; ci < brow.length; ci++) {
+      row[startCol + ci] = brow[ci] == null ? '' : String(brow[ci]);
+    }
   });
   setDirty(true);
   if (structural) refreshGrid();
-  else api.refreshCells({ force: true });
-  focusCell(fc.display, fc.col);
+  else api.refreshCells({ rowNodes: api.getRenderedNodes() });
+
+  const maxR = Math.max(0, displayedCount() - 1);
+  const maxC = Math.max(0, state.colCount - 1);
+  setSelection(
+    startDisplay,
+    startCol,
+    Math.min(maxR, startDisplay + block.length - 1),
+    Math.min(maxC, startCol + blockW - 1),
+    { focus: true },
+  );
 }
 
 /* ---------- rename column modal ---------- */
@@ -489,7 +820,7 @@ function hideContextMenu() {
   $('ctx-menu').classList.add('hidden');
 }
 
-function showContextMenu(ev, stateRow, col) {
+function showContextMenu(ev, stateRow, col, mode = 'cell') {
   ev.preventDefault();
   const menu = $('ctx-menu');
   menu.innerHTML = '';
@@ -511,30 +842,14 @@ function showContextMenu(ev, stateRow, col) {
   };
 
   const display = stateRow - dataOffset();
-  if (col >= 0) {
-    item('Copy cell', () => copyCell(false), { kbd: 'Ctrl+C' });
-    item('Cut cell', () => copyCell(true), { kbd: 'Ctrl+X' });
-    item('Paste', () => pasteClipboard(), { kbd: 'Ctrl+V' });
-  }
-  item('Copy row(s)', () => {
-    const sel = api.getSelectedNodes().map((n) => n.data.__i);
-    copyRows(sel.length ? sel.sort((a, b) => a - b) : [stateRow]);
-  });
-  div();
-  item('Insert row above', () => {
-    insertRow(stateRow);
-    focusCell(display, Math.max(col, 0));
-  });
-  item('Insert row below', () => {
-    insertRow(stateRow + 1);
-    focusCell(display + 1, Math.max(col, 0));
-  });
-  item('Duplicate row', () => duplicateRow(stateRow), { kbd: 'Ctrl+D' });
-  item('Move row up', () => moveRow(stateRow, -1) && focusCell(display - 1, Math.max(col, 0)), { kbd: 'Alt+↑' });
-  item('Move row down', () => moveRow(stateRow, 1) && focusCell(display + 1, Math.max(col, 0)), { kbd: 'Alt+↓' });
-  item('Delete row(s)', () => deleteRows(selectedStateRows().length ? selectedStateRows() : [stateRow]), { danger: true });
+  const bounds = selBounds();
+  const multiCell = (bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1) > 1;
+  const fullHeightSel = bounds.r1 === 0 && bounds.r2 >= displayedCount() - 1;
+  const multipleCols = fullHeightSel && bounds.c2 > bounds.c1;
+  const rowTargets = selectedStateRows();
 
-  if (col >= 0) {
+  if (mode === 'column') {
+    item(multipleCols ? 'Copy columns' : 'Copy column', () => copySelection(false), { kbd: 'Ctrl+C' });
     div();
     item('Insert column left', () => insertCol(col));
     item('Insert column right', () => insertCol(col + 1));
@@ -542,12 +857,36 @@ function showContextMenu(ev, stateRow, col) {
     item('Move column left', () => moveCol(col, -1));
     item('Move column right', () => moveCol(col, 1));
     if (state.headerRow) item('Rename column…', () => openRenameModal(col));
-    item('Delete column', () => deleteCol(col), { danger: true });
+    item(multipleCols ? 'Delete columns' : 'Delete column', () => {
+      if (multipleCols) deleteCols(bounds.c1, bounds.c2);
+      else deleteCol(col);
+    }, { danger: true });
     div();
     item('Sort column A → Z', () => sortByCol(col, true));
     item('Sort column Z → A', () => sortByCol(col, false));
     div();
-    item('Clear cell', () => clearFocusedCell(), { kbd: 'Del' });
+    item('Clear cells', () => clearSelectionCells(), { kbd: 'Del' });
+  } else if (mode === 'row') {
+    item('Copy row(s)', () => copyRows(rowTargets.length ? rowTargets : [stateRow]), { kbd: 'Ctrl+C' });
+    div();
+    item('Insert row above', () => {
+      insertRow(stateRow);
+      focusCell(display, Math.max(col, 0));
+    });
+    item('Insert row below', () => {
+      insertRow(stateRow + 1);
+      focusCell(display + 1, Math.max(col, 0));
+    });
+    item('Duplicate row', () => duplicateRow(stateRow), { kbd: 'Ctrl+D' });
+    item('Move row up', () => moveRow(stateRow, -1) && focusCell(display - 1, Math.max(col, 0)), { kbd: 'Alt+↑' });
+    item('Move row down', () => moveRow(stateRow, 1) && focusCell(display + 1, Math.max(col, 0)), { kbd: 'Alt+↓' });
+    item('Delete row(s)', () => deleteRows(rowTargets.length ? rowTargets : [stateRow]), { danger: true });
+  } else {
+    item(multiCell ? 'Copy selection' : 'Copy cell', () => copySelection(false), { kbd: 'Ctrl+C' });
+    item(multiCell ? 'Cut selection' : 'Cut cell', () => copySelection(true), { kbd: 'Ctrl+X' });
+    item('Paste', () => pasteClipboard(), { kbd: 'Ctrl+V' });
+    div();
+    item(multiCell ? 'Clear cells' : 'Clear cell', () => clearSelectionCells(), { kbd: 'Del' });
   }
 
   menu.classList.remove('hidden');
@@ -735,6 +1074,24 @@ function wireEvents() {
     if (!e.target.closest('#ctx-menu')) hideContextMenu();
   });
 
+  /* column-header context menu (AG Grid's event carries no MouseEvent) */
+  document.addEventListener('contextmenu', (e) => {
+    if (!state.loaded) return;
+    const target = e.target;
+    const header = target && target.closest && target.closest('.ag-header-cell');
+    if (!header) return;
+    if (target.closest('.ag-header-cell-resize')) return;
+    const colId = header.getAttribute('col-id');
+    if (!colId || colId[0] !== 'c') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const col = parseInt(colId.slice(1), 10);
+    const b = selBounds();
+    const columnSelected = b.r1 === 0 && b.r2 >= displayedCount() - 1 && col >= b.c1 && col <= b.c2;
+    if (!columnSelected) selectColumnAt(col, false);
+    showContextMenu(e, 0, col, 'column');
+  }, true);
+
   /* drag & drop */
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => {
@@ -744,10 +1101,24 @@ function wireEvents() {
     openFilePath(window.csvpad.pathForFile(f));
   });
 
+  /* selection drag ends anywhere */
+  document.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    mouseSelecting = true;
+    lastMouseShift = e.shiftKey;
+  }, true);
+  window.addEventListener('mouseup', () => {
+    mouseSelecting = false;
+    dragMode = null;
+  }, true);
+
   /* shortcuts */
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    const target = e.target;
+    const typing = !!(target && target.closest && target.closest('input, textarea, [contenteditable="true"]'));
+    const inGrid = !!(target && target.closest && target.closest('.ag-root-wrapper'));
     if (mod && k === 'o') {
       e.preventDefault();
       doOpen();
@@ -771,34 +1142,50 @@ function wireEvents() {
       if (!$('modal-backdrop').classList.contains('hidden')) closeModal();
       else if (!$('find-panel').classList.contains('hidden')) closeFind();
     } else if (state.loaded && api && !isEditing()) {
-      const inGrid = e.target.closest && e.target.closest('.ag-root-wrapper');
-      if (e.altKey && e.key === 'ArrowUp') {
+      if (mod && k === 'a' && !typing) {
         e.preventDefault();
+        e.stopPropagation();
+        selectAll();
+      } else if (mod && k === 'c' && !typing) {
+        e.preventDefault();
+        e.stopPropagation();
+        copySelection(false);
+      } else if (mod && k === 'x' && !typing) {
+        e.preventDefault();
+        e.stopPropagation();
+        copySelection(true);
+      } else if (mod && k === 'v' && !typing) {
+        e.preventDefault();
+        e.stopPropagation();
+        pasteClipboard();
+      } else if (inGrid && e.shiftKey && !mod && !e.altKey && e.key.startsWith('Arrow')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const dr = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+        const dc = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+        extendSelectionBy(dr, dc);
+      } else if (inGrid && e.altKey && e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
         const fc = focusedCell();
         if (fc && moveRow(fc.stateRow, -1)) focusCell(fc.display - 1, fc.col);
-      } else if (e.altKey && e.key === 'ArrowDown') {
+      } else if (inGrid && e.altKey && e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
         const fc = focusedCell();
         if (fc && moveRow(fc.stateRow, 1)) focusCell(fc.display + 1, fc.col);
-      } else if (mod && k === 'c' && inGrid) {
+      } else if (inGrid && mod && k === 'd') {
         e.preventDefault();
-        smartCopy(false);
-      } else if (mod && k === 'x' && inGrid) {
-        e.preventDefault();
-        smartCopy(true);
-      } else if (mod && k === 'v' && inGrid) {
-        e.preventDefault();
-        pasteClipboard();
-      } else if (mod && k === 'd') {
-        e.preventDefault();
+        e.stopPropagation();
         const fc = focusedCell();
         if (fc) duplicateRow(fc.stateRow);
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && inGrid) {
+      } else if (inGrid && (e.key === 'Delete' || e.key === 'Backspace')) {
         e.preventDefault();
-        clearFocusedCell();
+        e.stopPropagation();
+        deleteSelection();
       }
     }
-  });
+  }, true);
 }
 
 /* ---------- theme ---------- */
@@ -830,4 +1217,18 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* debug / probe hook */
-window.__cp = { state, openPath: openFilePath, newDoc, buildCsvText, focusCell, smartCopy, pasteClipboard };
+window.__cp = {
+  state,
+  selection,
+  openPath: openFilePath,
+  newDoc,
+  buildCsvText,
+  focusCell,
+  refreshGrid,
+  copySelection,
+  pasteClipboard,
+  selectAll,
+  selectRowAt,
+  selectColumnAt,
+  setSelection,
+};

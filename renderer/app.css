@@ -8,6 +8,7 @@
   --text-dim: #8b8f98;
   --accent: #34d399;
   --accent-dim: #34d39922;
+  --sel-bg: rgba(52, 211, 153, 0.16);
   --danger: #f87171;
 }
 
@@ -21,6 +22,7 @@
     --text-dim: #6b717c;
     --accent: #059669;
     --accent-dim: #05966918;
+    --sel-bg: rgba(5, 150, 105, 0.14);
   }
 }
 
@@ -118,6 +120,22 @@ button.primary:hover { filter: brightness(1.1); }
   text-align: right;
   font-variant-numeric: tabular-nums;
   user-select: none;
+}
+
+/* ---------- grid selection ---------- */
+
+.ag-cell.cp-sel {
+  background-color: var(--sel-bg) !important;
+}
+
+.ag-cell.cp-rownum.cp-sel-row {
+  background-color: var(--sel-bg) !important;
+  color: var(--text);
+}
+
+.ag-header-cell.cp-col-sel {
+  background-color: var(--sel-bg) !important;
+  color: var(--text);
 }
 
 /* ---------- find panel ---------- */

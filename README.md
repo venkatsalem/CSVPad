@@ -7,7 +7,9 @@ Electron + AG Grid + PapaParse.
 
 - Opens CSV/TSV/delimited files with auto-detected delimiter, encoding (BOM + jschardet), and line endings — all preserved on save
 - Editable grid with undo/redo (Ctrl+Z / Ctrl+Y), header-row toggle, spreadsheet-style column letters
-- Row/column operations via right-click menu: insert, delete, duplicate, move, sort A→Z / Z→A, rename column
+- Spreadsheet-style selection: click/drag or Shift+click any cell range, click row numbers to select rows, click column headers to select columns, Ctrl+A for the whole table
+- Clipboard works on any selection: copy/cut/paste TSV blocks (Excel-compatible), multi-cell pastes expand the grid
+- Context menus scoped to what you click: right-click row numbers for row operations, column headers for column operations (insert, delete, duplicate, move, sort, rename), and cells for copy/cut/paste
 - Find & replace (Ctrl+F / Ctrl+H) with match-case option
 - Recent files, drag-and-drop to open, unsaved-changes guard, OS dark/light theme
 
@@ -18,11 +20,16 @@ Electron + AG Grid + PapaParse.
 | Ctrl+N / Ctrl+O | New / Open |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
 | Ctrl+F / Ctrl+H | Find / Find & replace |
-| Ctrl+C / Ctrl+X | Copy / cut cell (rows when multi-selected via Ctrl/Shift+click) |
+| Ctrl+A | Select the whole table |
+| Click / drag | Select a cell range |
+| Shift+click / Shift+Arrows | Extend the selection |
+| Click or drag row numbers | Select rows (Shift+click extends) |
+| Click a column header | Select the whole column |
+| Ctrl+C / Ctrl+X | Copy / cut the selection (cell, range, rows or columns) |
 | Ctrl+V | Paste — multi-cell blocks expand the grid Excel-style |
+| Delete / Backspace | Clear cells — deletes whole rows/columns when a full row/column selection is active |
 | Ctrl+D | Duplicate row |
 | Alt+↑ / Alt+↓ | Move row up / down |
-| Delete | Clear cell |
 | Ctrl+Z / Ctrl+Y | Undo / redo cell edits |
 | F12 | DevTools |
 
