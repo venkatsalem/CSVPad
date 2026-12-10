@@ -16,6 +16,10 @@
     <button id="btn-save" title="Save (Ctrl+S)">Save</button>
     <button id="btn-saveas" title="Save As (Ctrl+Shift+S)">Save As</button>
     <div class="sep"></div>
+    <button id="btn-copy-csv" title="Copy the whole table as CSV">Copy CSV</button>
+    <button id="btn-copy-tsv" title="Copy the whole table as TSV">Copy TSV</button>
+    <button id="btn-copy-md" title="Copy the whole table as a Markdown table">Copy MD</button>
+    <div class="sep"></div>
     <label class="toggle" title="Treat the first row of the file as column headers">
       <input type="checkbox" id="chk-header" checked /> Header row
     </label>
@@ -62,6 +66,7 @@
   <footer id="status">
     <span id="st-dims">&#8211;</span>
     <span id="st-pos"></span>
+    <span id="st-msg"></span>
     <span class="spacer"></span>
     <span id="st-dirty" class="hidden" title="Unsaved changes">&#9679;</span>
     <span id="st-delim"></span>

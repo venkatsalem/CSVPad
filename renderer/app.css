@@ -138,6 +138,28 @@ button.primary:hover { filter: brightness(1.1); }
   color: var(--text);
 }
 
+/* Excel-style marching-ants border around the last copied range */
+.ag-cell.cp-copy {
+  --cp-t: none;
+  --cp-r: none;
+  --cp-b: none;
+  --cp-l: none;
+  background-image: var(--cp-t), var(--cp-r), var(--cp-b), var(--cp-l);
+  background-repeat: no-repeat;
+  background-size: 100% 2px, 2px 100%, 100% 2px, 2px 100%;
+  background-position: left top, right top, left bottom, left top;
+  animation: cp-ants 0.7s linear infinite;
+}
+.ag-cell.cp-copy-t { --cp-t: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 9px); }
+.ag-cell.cp-copy-b { --cp-b: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 9px); }
+.ag-cell.cp-copy-l { --cp-l: repeating-linear-gradient(180deg, var(--accent) 0 5px, transparent 5px 9px); }
+.ag-cell.cp-copy-r { --cp-r: repeating-linear-gradient(180deg, var(--accent) 0 5px, transparent 5px 9px); }
+
+@keyframes cp-ants {
+  from { background-position: left top, right top, left bottom, left top; }
+  to { background-position: 4px top, right 4px, 4px bottom, left 4px; }
+}
+
 /* ---------- find panel ---------- */
 
 #find-panel {
@@ -242,6 +264,7 @@ button.primary:hover { filter: brightness(1.1); }
 }
 
 #st-dirty { color: var(--accent); }
+#st-msg { color: var(--accent); }
 
 /* ---------- context menu ---------- */
 

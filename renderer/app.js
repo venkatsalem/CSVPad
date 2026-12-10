@@ -33,9 +33,9 @@ let matchIdx = -1;
  * full-height rectangle, so copy/paste/clear only need one code path.
  */
 const selection = { ar: 0, ac: 0, fr: 0, fc: 0 };
-let dragMode = null; // 'cell' | 'row' while the mouse button is down
+let copyRange = null; // last copied rectangle, highlighted until paste/Esc
+let dragMode = null; // 'cell' | 'row' | 'col' while the mouse button is down
 let mouseSelecting = false; // a left-button press inside the grid is in progress
-let lastMouseShift = false; // shift state of the latest mouse press (header events carry no Event)
 const ignoredFocusPositions = new Set(); // focus events caused by our own selection helpers
 let paintQueued = false;
 
@@ -60,6 +60,12 @@ function dataOffset() {
 
 function isEditing() {
   return api && api.getEditingCells().length > 0;
+}
+
+function isTypingTarget(target) {
+  if (!target || !target.closest) return false;
+  const el = target.closest('input, textarea, [contenteditable="true"]');
+  return !!(el && !el.closest('.hidden') && el.offsetParent !== null);
 }
 
 function confirmDiscard() {
@@ -89,6 +95,15 @@ function updateStatus() {
   $('st-delim').textContent = delimName(state.delimiter);
   $('st-enc').textContent = state.encoding.toUpperCase() + (state.bom ? ' BOM' : '');
   $('st-eol').textContent = state.newline === '\r\n' ? 'CRLF' : state.newline === '\r' ? 'CR' : 'LF';
+}
+
+let statusTimer = 0;
+
+function flashStatus(msg) {
+  const el = $('st-msg');
+  el.textContent = msg;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { el.textContent = ''; }, 1800);
 }
 
 /* ---------- selection ---------- */
@@ -233,24 +248,38 @@ function paintSelection() {
   paintQueued = false;
   const grid = $('grid');
   if (!grid) return;
-  grid.querySelectorAll('.cp-sel, .cp-sel-row, .cp-col-sel').forEach((el) => {
-    el.classList.remove('cp-sel', 'cp-sel-row', 'cp-col-sel');
+  grid.querySelectorAll('.cp-sel, .cp-sel-row, .cp-col-sel, .cp-copy').forEach((el) => {
+    el.classList.remove(
+      'cp-sel', 'cp-sel-row', 'cp-col-sel', 'cp-copy',
+      'cp-copy-t', 'cp-copy-r', 'cp-copy-b', 'cp-copy-l',
+    );
   });
   updateSelectionLabel();
   if (!state.loaded || !displayedCount()) return;
   const b = selBounds();
+  const cr = copyRange;
   grid.querySelectorAll('.ag-row[row-index]').forEach((rowEl) => {
     const r = parseInt(rowEl.getAttribute('row-index'), 10);
-    if (!(r >= b.r1 && r <= b.r2)) return;
+    const inSelRow = r >= b.r1 && r <= b.r2;
+    const inCopyRow = !!cr && r >= cr.r1 && r <= cr.r2;
+    if (!inSelRow && !inCopyRow) return;
     rowEl.querySelectorAll('.ag-cell[col-id]').forEach((cellEl) => {
       const colId = cellEl.getAttribute('col-id');
       if (colId === '#') {
-        cellEl.classList.add('cp-sel-row');
+        if (inSelRow) cellEl.classList.add('cp-sel-row');
         return;
       }
       if (!colId || colId[0] !== 'c') return;
       const c = parseInt(colId.slice(1), 10);
-      if (c >= b.c1 && c <= b.c2) cellEl.classList.add('cp-sel');
+      if (inSelRow && c >= b.c1 && c <= b.c2) cellEl.classList.add('cp-sel');
+      if (inCopyRow && c >= cr.c1 && c <= cr.c2) {
+        let edge = false;
+        if (r === cr.r1) { cellEl.classList.add('cp-copy-t'); edge = true; }
+        if (r === cr.r2) { cellEl.classList.add('cp-copy-b'); edge = true; }
+        if (c === cr.c1) { cellEl.classList.add('cp-copy-l'); edge = true; }
+        if (c === cr.c2) { cellEl.classList.add('cp-copy-r'); edge = true; }
+        if (edge) cellEl.classList.add('cp-copy');
+      }
     });
   });
   grid.querySelectorAll('.ag-header-cell[col-id]').forEach((headEl) => {
@@ -269,6 +298,107 @@ function queuePaint() {
   if (paintQueued) return;
   paintQueued = true;
   requestAnimationFrame(paintSelection);
+}
+
+/* ---------- undo / redo ---------- */
+
+const HISTORY_LIMIT = 200;
+const history = { entries: [], index: -1, applying: false };
+
+function pushHistory(entry) {
+  if (history.applying) return;
+  history.entries.length = history.index + 1;
+  history.entries.push(entry);
+  if (history.entries.length > HISTORY_LIMIT) history.entries.shift();
+  history.index = history.entries.length - 1;
+}
+
+function clearHistory() {
+  history.entries.length = 0;
+  history.index = -1;
+}
+
+function applyHistory(dir) {
+  const target = dir < 0 ? history.index : history.index + 1;
+  if (target < 0 || target >= history.entries.length) return false;
+  history.applying = true;
+  try {
+    const entry = history.entries[target];
+    if (dir < 0) entry.undo();
+    else entry.redo();
+    history.index = target + dir;
+    setDirty(true);
+  } finally {
+    history.applying = false;
+  }
+  updateStatus();
+  queuePaint();
+  flashStatus(dir < 0 ? 'Undo' : 'Redo');
+  return true;
+}
+
+function undo() {
+  return applyHistory(-1);
+}
+
+function redo() {
+  return applyHistory(1);
+}
+
+function snapshotRows(idxs) {
+  const snap = new Map();
+  for (const i of idxs) snap.set(i, [...(state.rows[i] || [])]);
+  return snap;
+}
+
+function restoreRows(snap) {
+  for (const [i, row] of snap) state.rows[i] = [...row];
+}
+
+function refreshRowsByIdx(idxs) {
+  if (!api) return;
+  const off = dataOffset();
+  const nodes = [];
+  for (const sr of idxs) {
+    const node = api.getDisplayedRowAtIndex(sr - off);
+    if (node) nodes.push(node);
+  }
+  if (nodes.length) api.refreshCells({ rowNodes: nodes });
+  queuePaint();
+}
+
+function rowSnapshotsEntry(before, after) {
+  const idxs = [...before.keys()];
+  return {
+    undo() {
+      restoreRows(before);
+      refreshRowsByIdx(idxs);
+    },
+    redo() {
+      restoreRows(after);
+      refreshRowsByIdx(idxs);
+    },
+  };
+}
+
+function cellChangesEntry(changes) {
+  const idxs = [...new Set(changes.map((c) => c.stateRow))];
+  return {
+    undo() {
+      for (const c of changes) {
+        const row = state.rows[c.stateRow];
+        if (row) row[c.col] = c.before;
+      }
+      refreshRowsByIdx(idxs);
+    },
+    redo() {
+      for (const c of changes) {
+        const row = state.rows[c.stateRow];
+        if (row) row[c.col] = c.after;
+      }
+      refreshRowsByIdx(idxs);
+    },
+  };
 }
 
 /* ---------- grid ---------- */
@@ -334,8 +464,6 @@ function initGrid() {
     columnDefs: [],
     rowData: [],
     defaultColDef: { resizable: true, sortable: false, minWidth: 70, width: 150 },
-    undoRedoCellEditing: true,
-    undoRedoCellEditingLimit: 200,
     stopEditingWhenCellsLoseFocus: true,
     suppressMovableColumns: true,
     preventDefaultOnContextMenu: true,
@@ -351,6 +479,16 @@ function initGrid() {
       if (typeof colKey !== 'string' || colKey[0] !== 'c') return;
       const c = parseInt(colKey.slice(1), 10);
       setSelection(p.rowIndex, c, p.rowIndex, c);
+    },
+    onCellValueChanged: (p) => {
+      const colId = p.column.getColId();
+      if (!colId || colId[0] !== 'c') return;
+      const stateRow = p.node.data.__i;
+      const col = parseInt(colId.slice(1), 10);
+      const before = p.oldValue == null ? '' : String(p.oldValue);
+      const after = p.newValue == null ? '' : String(p.newValue);
+      if (before === after) return;
+      pushHistory(cellChangesEntry([{ stateRow, col, before, after }]));
     },
     onCellMouseDown: (p) => {
       if (!state.loaded || p.rowIndex == null) return;
@@ -392,16 +530,6 @@ function initGrid() {
       clampSelection();
       queuePaint();
     },
-    onColumnHeaderClicked: (p) => {
-      if (!state.loaded || !p.column || !p.column.getColId) return;
-      const colId = p.column.getColId();
-      if (!colId || colId[0] !== 'c') return;
-      const ev = p.event;
-      if (ev && ev.target && ev.target.closest && ev.target.closest('.ag-header-cell-resize')) return;
-      // ColumnHeaderClickedEvent does not carry the MouseEvent, so use the
-      // shift state recorded from the preceding mousedown.
-      selectColumnAt(parseInt(colId.slice(1), 10), lastMouseShift);
-    },
     onViewportChanged: () => queuePaint(),
     onModelUpdated: () => queuePaint(),
     onCellContextMenu: (p) => {
@@ -409,10 +537,13 @@ function initGrid() {
       const colId = p.column.getColId();
       const c = colId === '#' ? -1 : parseInt(colId.slice(1), 10);
       const b = selBounds();
+      const multiCell = (b.r2 - b.r1 + 1) * (b.c2 - b.c1 + 1) > 1;
+      const rowSelection = b.c1 === 0 && b.c2 >= state.colCount - 1;
       const inside = c >= 0
         ? inSelection(p.rowIndex, c)
-        : p.rowIndex >= b.r1 && p.rowIndex <= b.r2 && b.c1 === 0 && b.c2 >= state.colCount - 1;
-      if (!inside) {
+        : rowSelection && p.rowIndex >= b.r1 && p.rowIndex <= b.r2;
+      // Keep a bulk selection intact while opening the menu for bulk actions.
+      if (!inside && (c < 0 || !multiCell)) {
         if (c >= 0) setSelection(p.rowIndex, c, p.rowIndex, c);
         else selectRowAt(p.rowIndex, false);
       }
@@ -441,6 +572,8 @@ function newDoc() {
   state.loaded = true;
   $('chk-header').checked = false;
   resetSelection();
+  copyRange = null;
+  clearHistory();
   setDirty(false);
   hideWelcome();
   refreshGrid();
@@ -474,6 +607,8 @@ function applyPayload(payload) {
   state.loaded = true;
   $('chk-header').checked = true;
   resetSelection();
+  copyRange = null;
+  clearHistory();
   setDirty(false);
   hideWelcome();
   refreshGrid();
@@ -548,9 +683,20 @@ function focusCell(display, col) {
 }
 
 function insertRow(at) {
-  state.rows.splice(at, 0, new Array(state.colCount).fill(''));
+  const row = new Array(state.colCount).fill('');
+  state.rows.splice(at, 0, row);
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.splice(at, 1);
+      refreshGrid();
+    },
+    redo() {
+      state.rows.splice(at, 0, [...row]);
+      refreshGrid();
+    },
+  });
 }
 
 function selectedStateRows() {
@@ -565,15 +711,39 @@ function selectedStateRows() {
 
 function deleteRows(stateIdxs) {
   if (!stateIdxs.length) return;
-  [...stateIdxs].sort((a, b) => b - a).forEach((i) => state.rows.splice(i, 1));
+  const removed = [...new Set(stateIdxs)]
+    .sort((a, b) => a - b)
+    .map((index) => ({ index, row: [...(state.rows[index] || [])] }));
+  [...removed].reverse().forEach(({ index }) => state.rows.splice(index, 1));
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      removed.forEach(({ index, row }) => state.rows.splice(index, 0, [...row]));
+      refreshGrid();
+    },
+    redo() {
+      [...removed].reverse().forEach(({ index }) => state.rows.splice(index, 1));
+      refreshGrid();
+    },
+  });
 }
 
 function duplicateRow(stateIdx) {
-  state.rows.splice(stateIdx + 1, 0, [...(state.rows[stateIdx] || [])]);
+  const copy = [...(state.rows[stateIdx] || [])];
+  state.rows.splice(stateIdx + 1, 0, copy);
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.splice(stateIdx + 1, 1);
+      refreshGrid();
+    },
+    redo() {
+      state.rows.splice(stateIdx + 1, 0, [...copy]);
+      refreshGrid();
+    },
+  });
 }
 
 function moveRow(stateIdx, dir) {
@@ -585,33 +755,86 @@ function moveRow(stateIdx, dir) {
   state.rows[target] = tmp;
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      const swap = state.rows[stateIdx];
+      state.rows[stateIdx] = state.rows[target];
+      state.rows[target] = swap;
+      refreshGrid();
+    },
+    redo() {
+      const swap = state.rows[stateIdx];
+      state.rows[stateIdx] = state.rows[target];
+      state.rows[target] = swap;
+      refreshGrid();
+    },
+  });
   return true;
 }
 
 function insertCol(at) {
-  state.rows.forEach((r) => r.splice(Math.min(at, r.length), 0, ''));
+  const positions = state.rows.map((r) => Math.min(at, r.length));
+  state.rows.forEach((r, i) => r.splice(positions[i], 0, ''));
   state.colCount++;
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.forEach((r, i) => r.splice(positions[i], 1));
+      state.colCount--;
+      refreshGrid();
+    },
+    redo() {
+      state.rows.forEach((r, i) => r.splice(positions[i], 0, ''));
+      state.colCount++;
+      refreshGrid();
+    },
+  });
 }
 
 function deleteCol(i) {
   if (state.colCount <= 1) return;
-  state.rows.forEach((r) => {
-    if (i < r.length) r.splice(i, 1);
-  });
+  const removed = state.rows.map((r) => (i < r.length ? r.splice(i, 1)[0] : null));
   state.colCount--;
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.forEach((r, k) => {
+        if (removed[k] != null) r.splice(i, 0, removed[k]);
+      });
+      state.colCount++;
+      refreshGrid();
+    },
+    redo() {
+      state.rows.forEach((r, k) => {
+        if (removed[k] != null) r.splice(i, 1);
+      });
+      state.colCount--;
+      refreshGrid();
+    },
+  });
 }
 
 function deleteCols(from, to) {
   const count = to - from + 1;
   if (count <= 0 || count >= state.colCount) return;
-  state.rows.forEach((r) => r.splice(from, count));
+  const removed = state.rows.map((r) => r.splice(from, count));
   state.colCount -= count;
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.forEach((r, k) => r.splice(from, 0, ...removed[k]));
+      state.colCount += count;
+      refreshGrid();
+    },
+    redo() {
+      state.rows.forEach((r) => r.splice(from, count));
+      state.colCount -= count;
+      refreshGrid();
+    },
+  });
   const keep = Math.min(from, state.colCount - 1);
   if (displayedCount()) setSelection(0, keep, displayedCount() - 1, keep);
 }
@@ -646,10 +869,24 @@ function deleteSelection() {
 }
 
 function duplicateCol(i) {
-  state.rows.forEach((r) => r.splice(Math.min(i + 1, r.length), 0, r[i] ?? ''));
+  const positions = state.rows.map((r) => Math.min(i + 1, r.length));
+  const values = state.rows.map((r) => r[i] ?? '');
+  state.rows.forEach((r, k) => r.splice(positions[k], 0, values[k]));
   state.colCount++;
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.forEach((r, k) => r.splice(positions[k], 1));
+      state.colCount--;
+      refreshGrid();
+    },
+    redo() {
+      state.rows.forEach((r, k) => r.splice(positions[k], 0, values[k]));
+      state.colCount++;
+      refreshGrid();
+    },
+  });
 }
 
 function moveCol(i, dir) {
@@ -663,10 +900,31 @@ function moveCol(i, dir) {
   });
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows.forEach((r) => {
+        const a = r[i] ?? '';
+        const b = r[j] ?? '';
+        r[i] = b;
+        r[j] = a;
+      });
+      refreshGrid();
+    },
+    redo() {
+      state.rows.forEach((r) => {
+        const a = r[i] ?? '';
+        const b = r[j] ?? '';
+        r[i] = b;
+        r[j] = a;
+      });
+      refreshGrid();
+    },
+  });
 }
 
 function sortByCol(i, asc) {
   const off = dataOffset();
+  const before = state.rows.slice();
   const body = state.rows.slice(off);
   body.sort((ra, rb) => {
     const a = String(ra[i] ?? '');
@@ -675,8 +933,19 @@ function sortByCol(i, asc) {
     return asc ? cmp : -cmp;
   });
   state.rows = state.rows.slice(0, off).concat(body);
+  const after = state.rows.slice();
   setDirty(true);
   refreshGrid();
+  pushHistory({
+    undo() {
+      state.rows = before;
+      refreshGrid();
+    },
+    redo() {
+      state.rows = after;
+      refreshGrid();
+    },
+  });
 }
 
 function clearSelectionCells() {
@@ -684,10 +953,14 @@ function clearSelectionCells() {
   const b = selBounds();
   const fullWidth = b.c1 === 0 && b.c2 >= state.colCount - 1;
   const touched = new Set();
+  const stateIdxs = [];
   let changed = false;
+  const before = new Map();
   for (let r = b.r1; r <= b.r2; r++) {
     const node = api.getDisplayedRowAtIndex(r);
     if (!node) continue;
+    stateIdxs.push(node.data.__i);
+    before.set(node.data.__i, [...(state.rows[node.data.__i] || [])]);
     const row = state.rows[node.data.__i];
     if (!row) continue;
     if (fullWidth) {
@@ -706,8 +979,10 @@ function clearSelectionCells() {
     }
   }
   if (!changed) return;
+  const after = snapshotRows(stateIdxs);
   setDirty(true);
   api.refreshCells({ rowNodes: [...touched] });
+  pushHistory(rowSnapshotsEntry(before, after));
   queuePaint();
 }
 
@@ -717,6 +992,14 @@ function copyRows(stateIdxs) {
   const rows = stateIdxs.map((i) => (state.rows[i] || []).map((c) => (c == null ? '' : String(c))));
   if (!rows.length) return;
   window.csvpad.clipWrite(Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' }));
+  const displays = stateIdxs.map((i) => i - dataOffset());
+  copyRange = {
+    r1: Math.min(...displays),
+    r2: Math.max(...displays),
+    c1: 0,
+    c2: Math.max(0, state.colCount - 1),
+  };
+  queuePaint();
 }
 
 function copySelection(cut) {
@@ -733,8 +1016,61 @@ function copySelection(cut) {
   }
   if (!rows.length) return false;
   window.csvpad.clipWrite(Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' }));
+  copyRange = { ...b };
+  queuePaint();
   if (cut) clearSelectionCells();
   return true;
+}
+
+function tableMatrix() {
+  return state.rows.map((r) => {
+    const row = [];
+    for (let c = 0; c < state.colCount; c++) row.push(r[c] == null ? '' : String(r[c]));
+    return row;
+  });
+}
+
+function copyWholeTable(format) {
+  if (!state.loaded) return;
+  const rows = tableMatrix();
+  let text;
+  if (format === 'csv') {
+    text = Papa.unparse(rows, { delimiter: ',', newline: '\r\n' });
+  } else if (format === 'tsv') {
+    text = Papa.unparse(rows, { delimiter: '\t', newline: '\r\n' });
+  } else {
+    const esc = (v) => String(v ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+    const header = state.headerRow && rows.length
+      ? rows[0]
+      : Array.from({ length: state.colCount }, (_, c) => colLetter(c));
+    const body = state.headerRow ? rows.slice(1) : rows;
+    const head = `| ${header.map(esc).join(' | ')} |`;
+    const sep = `| ${header.map(() => '---').join(' | ')} |`;
+    const lines = body.map((r) => `| ${r.map(esc).join(' | ')} |`);
+    text = [head, sep, ...lines].join('\n');
+  }
+  window.csvpad.clipWrite(text);
+  flashStatus(`Copied as ${format.toUpperCase()}`);
+}
+
+function applyPasteBlock(startState, startCol, block) {
+  const blockW = Math.max(1, ...block.map((r) => r.length));
+  const needRows = startState + block.length - state.rows.length;
+  for (let i = 0; i < needRows; i++) {
+    state.rows.push(new Array(state.colCount).fill(''));
+  }
+  if (state.colCount < startCol + blockW) {
+    state.colCount = startCol + blockW;
+    state.rows.forEach((row) => {
+      while (row.length < state.colCount) row.push('');
+    });
+  }
+  block.forEach((brow, ri) => {
+    const row = state.rows[startState + ri];
+    for (let ci = 0; ci < brow.length; ci++) {
+      row[startCol + ci] = brow[ci] == null ? '' : String(brow[ci]);
+    }
+  });
 }
 
 async function pasteClipboard() {
@@ -751,33 +1087,46 @@ async function pasteClipboard() {
   if (!node) return;
   const startState = node.data.__i;
   const blockW = Math.max(1, ...block.map((r) => r.length));
+  const structural = startState + block.length > state.rows.length || startCol + blockW > state.colCount;
 
-  let structural = false;
-  const needRows = startState + block.length - state.rows.length;
-  for (let i = 0; i < needRows; i++) {
-    state.rows.push(new Array(state.colCount).fill(''));
-    structural = true;
-  }
-  if (state.colCount < startCol + blockW) {
-    state.colCount = startCol + blockW;
-    state.rows.forEach((row) => {
-      while (row.length < state.colCount) row.push('');
-    });
-    structural = true;
+  let before;
+  let beforeCols = state.colCount;
+  let touchedIdxs = [];
+  if (structural) {
+    before = state.rows.map((row) => [...row]);
+  } else {
+    touchedIdxs = Array.from({ length: block.length }, (_, i) => startState + i);
+    before = snapshotRows(touchedIdxs);
   }
 
-  block.forEach((brow, ri) => {
-    const row = state.rows[startState + ri];
-    for (let ci = 0; ci < brow.length; ci++) {
-      row[startCol + ci] = brow[ci] == null ? '' : String(brow[ci]);
-    }
-  });
+  applyPasteBlock(startState, startCol, block);
   setDirty(true);
   if (structural) refreshGrid();
   else api.refreshCells({ rowNodes: api.getRenderedNodes() });
 
+  if (structural) {
+    const after = state.rows.map((row) => [...row]);
+    const afterCols = state.colCount;
+    pushHistory({
+      undo() {
+        state.rows = before.map((row) => [...row]);
+        state.colCount = beforeCols;
+        refreshGrid();
+      },
+      redo() {
+        state.rows = after.map((row) => [...row]);
+        state.colCount = afterCols;
+        refreshGrid();
+      },
+    });
+  } else {
+    const after = snapshotRows(touchedIdxs);
+    pushHistory(rowSnapshotsEntry(before, after));
+  }
+
   const maxR = Math.max(0, displayedCount() - 1);
   const maxC = Math.max(0, state.colCount - 1);
+  copyRange = null;
   setSelection(
     startDisplay,
     startCol,
@@ -805,13 +1154,27 @@ function closeModal() {
 }
 
 function confirmRename() {
-  if (renameColIdx < 0 || !state.headerRow) return closeModal();
+  const i = renameColIdx;
+  if (i < 0 || !state.headerRow) return closeModal();
   const row = state.rows[0];
-  while (row.length <= renameColIdx) row.push('');
-  row[renameColIdx] = $('rename-input').value;
+  while (row.length <= i) row.push('');
+  const before = String(row[i] ?? '');
+  const after = $('rename-input').value;
+  row[i] = after;
   setDirty(true);
   closeModal();
   refreshGrid();
+  if (before === after) return;
+  pushHistory({
+    undo() {
+      if (state.rows[0]) state.rows[0][i] = before;
+      refreshGrid();
+    },
+    redo() {
+      if (state.rows[0]) state.rows[0][i] = after;
+      refreshGrid();
+    },
+  });
 }
 
 /* ---------- context menu ---------- */
@@ -959,9 +1322,15 @@ function replaceCurrent() {
   const q = $('find-input').value;
   if (!q) return;
   const m = matches[matchIdx];
-  const row = state.rows[m.display + dataOffset()];
-  row[m.col] = replaceInCell(String(row[m.col] ?? ''), q, $('replace-input').value, $('find-case').checked);
-  setDirty(true);
+  const stateRow = m.display + dataOffset();
+  const row = state.rows[stateRow];
+  const before = String(row[m.col] ?? '');
+  const after = replaceInCell(before, q, $('replace-input').value, $('find-case').checked);
+  if (before !== after) {
+    row[m.col] = after;
+    pushHistory(cellChangesEntry([{ stateRow, col: m.col, before, after }]));
+    setDirty(true);
+  }
   api.refreshCells({ force: true });
   const keep = matchIdx;
   computeMatches();
@@ -976,10 +1345,18 @@ function replaceAll() {
   computeMatches();
   if (!matches.length) return;
   const off = dataOffset();
+  const changes = [];
   for (const m of matches) {
-    const row = state.rows[m.display + off];
-    row[m.col] = replaceInCell(String(row[m.col] ?? ''), q, rep, cs);
+    const stateRow = m.display + off;
+    const row = state.rows[stateRow];
+    const before = String(row[m.col] ?? '');
+    const after = replaceInCell(before, q, rep, cs);
+    if (before === after) continue;
+    row[m.col] = after;
+    changes.push({ stateRow, col: m.col, before, after });
   }
+  if (!changes.length) return;
+  pushHistory(cellChangesEntry(changes));
   setDirty(true);
   api.refreshCells({ force: true });
   computeMatches();
@@ -1021,6 +1398,9 @@ function wireEvents() {
   $('btn-open').addEventListener('click', doOpen);
   $('btn-save').addEventListener('click', () => saveFile(false));
   $('btn-saveas').addEventListener('click', () => saveFile(true));
+  $('btn-copy-csv').addEventListener('click', () => copyWholeTable('csv'));
+  $('btn-copy-tsv').addEventListener('click', () => copyWholeTable('tsv'));
+  $('btn-copy-md').addEventListener('click', () => copyWholeTable('md'));
   $('btn-find').addEventListener('click', () => openFind(!$('find-panel').classList.contains('hidden')));
   $('w-open').addEventListener('click', doOpen);
   $('w-new').addEventListener('click', newDoc);
@@ -1033,9 +1413,7 @@ function wireEvents() {
 
   $('btn-add-row').addEventListener('click', () => {
     if (!state.loaded) return;
-    state.rows.push(new Array(state.colCount).fill(''));
-    setDirty(true);
-    refreshGrid();
+    insertRow(state.rows.length);
     api.ensureIndexVisible(state.rows.length - dataOffset() - 1);
   });
 
@@ -1101,12 +1479,44 @@ function wireEvents() {
     openFilePath(window.csvpad.pathForFile(f));
   });
 
-  /* selection drag ends anywhere */
+  /* selection: mouse-down marks the anchor for cells, rows, columns and the corner */
   document.addEventListener('mousedown', (e) => {
+    if (!state.loaded) return;
+    if (e.button === 2) {
+      // A right click must not collapse a bulk selection before its menu opens.
+      mouseSelecting = true;
+      const cell = e.target.closest && e.target.closest('.ag-cell');
+      const rowEl = e.target.closest && e.target.closest('.ag-row[row-index]');
+      if (cell && rowEl) ignoreFocusAt(Number(rowEl.getAttribute('row-index')), cell.getAttribute('col-id'));
+      return;
+    }
     if (e.button !== 0) return;
     mouseSelecting = true;
-    lastMouseShift = e.shiftKey;
+    const head = e.target.closest && e.target.closest('.ag-header-cell');
+    if (!head || e.target.closest('.ag-header-cell-resize')) return;
+    const colId = head.getAttribute('col-id');
+    if (colId === '#') {
+      selectAll();
+    } else if (colId && colId[0] === 'c') {
+      dragMode = 'col';
+      selectColumnAt(parseInt(colId.slice(1), 10), e.shiftKey);
+    }
   }, true);
+
+  /* click-drag across column headers selects a column range */
+  document.addEventListener('mouseover', (e) => {
+    if (dragMode !== 'col' || !state.loaded) return;
+    const head = e.target.closest && e.target.closest('.ag-header-cell');
+    if (!head) return;
+    const colId = head.getAttribute('col-id');
+    if (!colId || colId[0] !== 'c') return;
+    selection.ar = 0;
+    selection.fr = Math.max(0, displayedCount() - 1);
+    selection.fc = parseInt(colId.slice(1), 10);
+    clampSelection();
+    queuePaint();
+  }, true);
+
   window.addEventListener('mouseup', () => {
     mouseSelecting = false;
     dragMode = null;
@@ -1117,7 +1527,7 @@ function wireEvents() {
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     const target = e.target;
-    const typing = !!(target && target.closest && target.closest('input, textarea, [contenteditable="true"]'));
+    const typing = isTypingTarget(target);
     const inGrid = !!(target && target.closest && target.closest('.ag-root-wrapper'));
     if (mod && k === 'o') {
       e.preventDefault();
@@ -1139,8 +1549,17 @@ function wireEvents() {
       openFind(true);
     } else if (e.key === 'Escape') {
       hideContextMenu();
+      if (copyRange) {
+        copyRange = null;
+        queuePaint();
+      }
       if (!$('modal-backdrop').classList.contains('hidden')) closeModal();
       else if (!$('find-panel').classList.contains('hidden')) closeFind();
+    } else if (state.loaded && api && !isEditing() && !typing && mod && (k === 'z' || k === 'y')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (k === 'y' || e.shiftKey) redo();
+      else undo();
     } else if (state.loaded && api && !isEditing()) {
       if (mod && k === 'a' && !typing) {
         e.preventDefault();
@@ -1231,4 +1650,8 @@ window.__cp = {
   selectRowAt,
   selectColumnAt,
   setSelection,
+  copyWholeTable,
+  history,
+  undo,
+  redo,
 };
